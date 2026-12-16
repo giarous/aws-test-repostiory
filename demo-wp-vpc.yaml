@@ -1,22 +1,77 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: WordPress on EC2 - built step by step
+Description: >
+  WordPress on a single EC2 instance (Apache httpd + PHP + MariaDB) in its own VPC
+  with a public subnet, route table (local + 0.0.0.0/0 -> IGW) and Internet Gateway.
 
+# ---------------------------------------------------------------------------
+# Parameters: the values you can change at deploy time
+# ---------------------------------------------------------------------------
 Parameters:
   ProjectName:
     Type: String
     Default: wp-demo
+    Description: Prefix used in the Name tag of every resource
 
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: Address range of the VPC
+
+  PublicSubnetCidr:
+    Type: String
+    Default: 10.0.1.0/24
+    Description: Address range of the public subnet (must sit inside VpcCidr)
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+    Description: EC2 instance size
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI, looked up from SSM at deploy time
+
+  KeyName:
+    Type: String
+    Default: ""
+    Description: (Optional) Name of an existing EC2 key pair for SSH. Leave empty to skip.
+
+  SshCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Who may SSH in. Use your own IP, e.g. 203.0.113.10/32
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 41
+    AllowedPattern: "[a-zA-Z0-9]+"
+    ConstraintDescription: 8-41 letters and digits only
+    Description: Password for the WordPress MariaDB user
+
+Conditions:
+  HasKeyName: !Not [!Equals [!Ref KeyName, ""]]
+
+# ---------------------------------------------------------------------------
+# Resources: built in this order -> VPC, IGW, Subnet, RouteTable + Routes, SG, EC2
+# ---------------------------------------------------------------------------
 Resources:
+
+  # 1. VPC ------------------------------------------------------------------
   VPC:
     Type: AWS::EC2::VPC
     Properties:
-      CidrBlock: 10.0.0.0/16
+      CidrBlock: !Ref VpcCidr
       EnableDnsSupport: true
       EnableDnsHostnames: true
       Tags:
         - Key: Name
           Value: !Sub ${ProjectName}-vpc
 
+  # 2. Internet Gateway + attachment to the VPC -----------------------------
   InternetGateway:
     Type: AWS::EC2::InternetGateway
     Properties:
@@ -29,22 +84,27 @@ Resources:
     Properties:
       VpcId: !Ref VPC
       InternetGatewayId: !Ref InternetGateway
-  
+
+  # 3. Public subnet --------------------------------------------------------
   PublicSubnet:
     Type: AWS::EC2::Subnet
     Properties:
       VpcId: !Ref VPC
-      CidrBlock: 10.0.1.0/24
+      CidrBlock: !Ref PublicSubnetCidr
       AvailabilityZone: !Select [0, !GetAZs ""]
       MapPublicIpOnLaunch: true
       Tags:
         - Key: Name
           Value: !Sub ${ProjectName}-public-subnet
 
+  # 4. Route table + routes (local route is added automatically) ------------
   PublicRouteTable:
     Type: AWS::EC2::RouteTable
     Properties:
       VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-public-rt
 
   DefaultRoute:
     Type: AWS::EC2::Route
@@ -59,25 +119,98 @@ Resources:
     Properties:
       SubnetId: !Ref PublicSubnet
       RouteTableId: !Ref PublicRouteTable
-      
+
+  # 5. Security group: HTTP from anywhere, SSH from SshCidr -----------------
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP and SSH for WordPress
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - Description: HTTP from the internet
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - Description: SSH for admin
+          IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref SshCidr
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-web-sg
+
+  # 6. EC2 instance running httpd + MariaDB + WordPress ---------------------
   WebServer:
     Type: AWS::EC2::Instance
-    DependsOn: DefaultRoute
+    DependsOn: DefaultRoute          # needs internet access to install packages
     CreationPolicy:
       ResourceSignal:
         Count: 1
-        Timeout: PT15M
+        Timeout: PT15M               # stack waits for cfn-signal from user data
     Properties:
-      ImageId: !Ref LatestAmiId          # SSM parameter: latest Amazon Linux 2023
+      ImageId: !Ref LatestAmiId
       InstanceType: !Ref InstanceType
+      KeyName: !If [HasKeyName, !Ref KeyName, !Ref AWS::NoValue]
       SubnetId: !Ref PublicSubnet
-      SecurityGroupIds: [!Ref WebSecurityGroup]
+      SecurityGroupIds:
+        - !Ref WebSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-server
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          ...install httpd, php, mariadb, wordpress...
+          set -euxo pipefail
+
+          # cfn-signal tells CloudFormation whether setup worked
+          dnf install -y aws-cfn-bootstrap
+          trap '/opt/aws/bin/cfn-signal -e 1 --stack ${AWS::StackName} --resource WebServer --region ${AWS::Region}' ERR
+
+          DB_NAME="wordpress"
+          DB_USER="wpuser"
+          DB_PASSWORD="${DBPassword}"
+
+          # httpd + PHP + MariaDB
+          dnf update -y
+          dnf install -y httpd php php-fpm php-mysqlnd php-gd php-mbstring php-xml mariadb105-server wget tar
+          systemctl enable --now mariadb php-fpm httpd
+
+          # Database and user for WordPress
+          mysql -u root <<SQL
+          CREATE DATABASE IF NOT EXISTS $DB_NAME;
+          CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASSWORD';
+          GRANT ALL PRIVILEGES ON $DB_NAME.* TO '$DB_USER'@'localhost';
+          FLUSH PRIVILEGES;
+          SQL
+
+          # WordPress files
+          cd /tmp
+          wget -q https://wordpress.org/latest.tar.gz
+          tar -xzf latest.tar.gz
+          cp -r wordpress/* /var/www/html/
+          cd /var/www/html
+          cp wp-config-sample.php wp-config.php
+          sed -i "s/database_name_here/$DB_NAME/; s/username_here/$DB_USER/; s/password_here/$DB_PASSWORD/" wp-config.php
+          chown -R apache:apache /var/www/html
+          systemctl restart php-fpm httpd
+
+          # Success
           /opt/aws/bin/cfn-signal -e 0 --stack ${AWS::StackName} --resource WebServer --region ${AWS::Region}
 
+# ---------------------------------------------------------------------------
+# Outputs: what you need after the stack is built
+# ---------------------------------------------------------------------------
 Outputs:
+  WebsiteURL:
+    Description: Open this to finish the WordPress install
+    Value: !Sub http://${WebServer.PublicDnsName}
+  PublicIP:
+    Value: !GetAtt WebServer.PublicIp
   VpcId:
     Value: !Ref VPC
+  SubnetId:
+    Value: !Ref PublicSubnet
+  InstanceId:
+    Value: !Ref WebServer
