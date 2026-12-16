@@ -2,9 +2,6 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: WordPress on EC2 - built step by step
 
 Parameters:
-  ProjectName:
-    Type: String
-    Default: wp-test
 
 Resources:
   VPC:
@@ -15,7 +12,20 @@ Resources:
       EnableDnsHostnames: true
       Tags:
         - Key: Name
-          Value: !Sub ${ProjectName}-vpc
+          Value: wp-test-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: vpc-test-igw
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
 
 Outputs:
   VpcId:
